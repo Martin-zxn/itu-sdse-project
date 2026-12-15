@@ -1,3 +1,6 @@
+import base64
+from io import BytesIO
+from PIL import Image
 import json
 import os
 import subprocess
@@ -89,20 +92,54 @@ def health():
         status_code=503,
     )
 
+def validate_images(body):
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    if not isinstance(payload, dict) or set(payload) != {"instances"}:
+        raise HTTPException(status_code=400, detail="Expected instances")
+
+    images = payload["instances"]
+
+    if not isinstance(images, list) or not images:
+        raise HTTPException(status_code=400, detail="Expected a list of images")
+
+    for image in images:
+        if not isinstance(image, str):
+            raise HTTPException(status_code=400, detail="Invalid image")
+
+        try:
+            image_bytes = base64.b64decode(image, validate=True)
+            with Image.open(BytesIO(image_bytes)) as img:
+                img.verify()
+        except (ValueError, OSError, SyntaxError, Image.DecompressionBombError):
+            raise HTTPException(status_code=400, detail="Invalid image")
+
+    return payload
+
 
 @app.post("/invocations")
 @app.post("/infer")
 async def invocations(request: Request):
-    body = await request.body()
+    body = bytearray()
+
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="Request too large",
+            )
+
+    payload = validate_images(body)
+    body = json.dumps(payload).encode()
 
     req = urllib.request.Request(
         f"http://{upstream_host}:{upstream_port}/invocations",
         data=body,
-        headers={
-            "Content-Type": request.headers.get(
-                "content-type", "application/json"
-            )
-        },
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
 
@@ -130,7 +167,7 @@ async def invocations(request: Request):
             content={"status": "error", "detail": str(e)},
             status_code=502,
         )
-
+    
 
 @app.get("/version")
 def version():

@@ -50,3 +50,29 @@ def test_drift_without_baseline(monkeypatch, tmp_path):
         drift(days=7)
 
     assert exc.value.status_code == 503
+
+
+def test_invalid_image():
+    from ccds.serving.app import validate_images
+
+    body = json.dumps({"instances": ["/etc/passwd"]})
+
+    with pytest.raises(HTTPException) as exc:
+        validate_images(body)
+
+    assert exc.value.status_code == 400
+
+
+def test_valid_image():
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from ccds.serving.app import validate_images
+
+    buffer = BytesIO()
+    Image.new("RGB", (64, 64)).save(buffer, format="JPEG")
+
+    image = base64.b64encode(buffer.getvalue()).decode()
+    payload = {"instances": [image]}
+
+    assert validate_images(json.dumps(payload)) == payload
