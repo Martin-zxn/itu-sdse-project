@@ -1,0 +1,36 @@
+name: Check Model Drift
+
+on:
+  schedule:
+    - cron: '30 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  check-drift:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check drift and trigger retraining
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          URL="https://mlops-itu-jtk.victoriousmushroom-818dcf2d.norwayeast.azurecontainerapps.io"
+
+          RESPONSE=$(curl -fsS --max-time 60 "$URL/drift")
+          echo "$RESPONSE"
+
+          DRIFT=$(echo "$RESPONSE" | jq -r '.overall_drift_detected')
+
+          if [ "$DRIFT" = "true" ]; then
+            echo "Drift detected - retraining model"
+            gh workflow run train.yml --ref main --repo "$GITHUB_REPOSITORY"
+          elif [ "$DRIFT" = "false" ]; then
+            echo "No drift detected - keeping current model"
+          else
+            echo "Invalid drift response"
+            exit 1
+          fi

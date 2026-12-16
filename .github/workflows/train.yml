@@ -44,7 +44,7 @@ jobs:
 
       - name: Build Docker image
         run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/model-serve:${GITHUB_SHA}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/model-serve:${GITHUB_SHA}-${GITHUB_RUN_ID}"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
           docker build -t "$IMAGE" -f docker/Dockerfile.model-serve .
 
@@ -94,7 +94,7 @@ jobs:
 
       - name: Deploy to Azure
         run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/model-serve:${GITHUB_SHA}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/model-serve:${GITHUB_SHA}-${GITHUB_RUN_ID}"
           az containerapp update \
             --name mlops-itu-jtk \
             --resource-group mlops-itu-rg \
