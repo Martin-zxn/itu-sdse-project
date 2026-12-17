@@ -1,105 +1,229 @@
-# ITU BDS MLOPS'26 - Project (V2)
+# Pharmaceutical Vial Classification
 
-## Task
+ITU BDS MLOps'26 group project
 
-Based on the input provided (see below), fork the repository and restructure the code to adhere to the concepts and ideas you have seen throughout the course. The diagram below provides a detailed overview of the structure that the solution is expected to follow.
+## About the project
 
-![Project architecture](./docs/project-architecture.png)
+The goal of this project is to classify images of pharmaceutical vials as clean or defective.
 
-For the exam submission, we expect you to submit a pdf containing:
-- the list of members of the group
-- the link to the github.com public repository hosting your solution
-  - following the above, there is *no need* to invite the teaching staff as collaborators
+- `0` = clean vial
+- `1` = defective vial (for example, a vial containing glass, rubber, plastic or sand)
 
-The repository linked in the submission should contain:
+We started with the two notebooks provided in the course and split the code into smaller Python files. We also set up an automated pipeline that downloads the data, trains the model, tests it, deploys it and checks for drift.
 
-- A README.md file that describes the project
-- GitHub automation workflow
-- Dagger workflow (in Go)
-- All history
+## Project structure
 
-## Inputs
+We use the Cookiecutter Data Science (CCDS) project structure to keep the different parts of the project organized.
 
-You are given the following material:
-- Python monoliths (see `notebooks` folder)
-- Raw input data (pulled from the object store by the training notebook)
-- Group login to https://sdse-event-engine-r5ih8.ondigitalocean.app/ for monitoring deployed model
-- DigitalOcean App Platform spec for the deployment (see `infra/digitalocean/app.yaml`)
+```text
+itu-sdse-project/
+├── .github/workflows/
+│   ├── tests.yml             # Runs the tests
+│   ├── train.yml             # Training, validation and deployment
+│   └── drift.yml             # Drift checks and retraining
+├── .dvc/                     # DVC configuration and metadata cache
+├── dagger/
+│   └── pipeline.go           # Automated training pipeline
+├── data/                     # Training and test data
+├── docker/
+│   └── Dockerfile.model-serve # Builds the serving image
+├── docs/                     # Diagrams and dataset documentation
+├── infra/                    # Azure and original DigitalOcean configuration
+├── notebooks/                # Original notebooks and requirements
+├── src/ccds/
+│   ├── config.py             # Configuration
+│   ├── dataset.py            # Downloads the data
+│   ├── modeling/
+│   │   ├── model.py          # CNN model
+│   │   ├── train.py          # Trains and evaluates the model
+│   │   └── export.py         # Saves the model for validation and serving
+│   ├── monitoring/
+│   │   └── drift.py          # Detects drift
+│   └── serving/
+│       ├── wrapper.py        # Makes and logs predictions
+│       └── app.py            # API endpoints
+├── tests/                    # Python tests
+└── README.md
+```
 
-## Outputs
+## Data and model
 
-- Your GitHub repository (including all history)
-  - A README.md file that describes the project
-  - GitHub automation workflow
-  - Dagger workflow (in Go)
-- Model artifacts produced by GitHub workflow
-- Hosted endpoint in DigitalOcean
-  - /health that returns {"status": "ok"}
-  - /invocations that take binary image payload
-  - /drift that returns model/data drift information
+We use DVC to keep track of the dataset metadata. The images are downloaded from the provided object store and are not stored in Git.
 
-## Image model
+We use a convolutional neural network (CNN) built with PyTorch. The model takes 64 x 64 RGB images as input. The data used in training is split into 70% training, 15% validation and 15% test data, while keeping the class distribution similar across the splits.
 
-Prepare `data/images/metadata.csv` and the corresponding images under
-`data/images/raw` as in `notebooks/01_training.ipynb`, then train the model with:
+The training set is used to train the model. The validation set is used to find the classification threshold and calculate the baseline for drift detection. The test set is used to evaluate the trained model. We use MLflow to log training parameters and results, including accuracy and F1-score.
+
+## How to run the project
+
+### Requirements
+
+- Python 3.13
+- Go (see `dagger/go.mod` for the version)
+- Docker (make sure Docker is running)
+- Git
+
+Clone the repository:
 
 ```bash
-pip install -r notebooks/requirements.txt
+git clone https://github.com/Martin-zxn/itu-sdse-project.git
+cd itu-sdse-project
+```
+
+### Run the Dagger pipeline
+
+The easiest way to train the model and generate the model artifacts is to run the Dagger pipeline:
+
+```bash
+cd dagger
+go run .
+cd ..
+```
+
+Dagger installs the dependencies, restores the metadata, downloads the images, trains and evaluates the model, and saves the files needed for validation and deployment.
+
+### Run the Python files directly (without Dagger)
+
+If you want to run the individual steps locally instead, install the dependencies:
+
+```bash
+python -m pip install -r notebooks/requirements.txt
+```
+
+Restore the metadata and download the images:
+
+```bash
+dvc checkout
+PYTHONPATH=src python -c "from ccds.dataset import pull_data_from_dvc; pull_data_from_dvc()"
+```
+
+Train the model:
+
+```bash
 PYTHONPATH=src python -m ccds.modeling.train
 ```
 
-PowerShell alternative:
+Export the model:
 
-```powershell
-$env:PYTHONPATH = "src"; python -m ccds.modeling.train
+```bash
+PYTHONPATH=src python -m ccds.modeling.export
 ```
 
-The script writes `artifacts/vial_cnn_model.pth`, a PyTorch checkpoint containing
-the `SimpleCNN` state dictionary and its architecture, input/output shapes,
-classification threshold, and class count. The linked model-validator action
-expects a separate `model/model.pkl` joblib artifact containing a scikit-learn
-model for 12-column tabular inputs, so it cannot validate this image CNN
-checkpoint.
-It also writes `artifacts/drift_baseline_stats.json` using the validation set,
-matching the baseline statistics format from the training notebook.
+For PowerShell on Windows, set `$env:PYTHONPATH = "src"` first and remove `PYTHONPATH=src` from the Python commands.
 
-> **NOTE:**
-> The Dagger workflow can be run locally or inside the GitHub workflow—both are viable options during development.
->
-> The Dagger workflow can run locally and can also be made to produce outputs locally during development. But when wrapping the Dagger workflow in a GitHub workflow, the output is instead stored inside the GitHub runner (i.e. a virtual machine).
->
-> Use the publicly available [`actions/upload-artifact`](https://github.com/actions/upload-artifact) to store the model artifact in the GitHub worklow pipeline.
->
-> This model artifact can then be picked up by the [action provided](https://github.com/lasselundstenjensen/itu-sdse-project-model-validator), which will run some inference tests to ensure that the correct model was trained.
+### Model artifacts
 
-## How will we assess
+The Dagger pipeline exports the following files:
 
-Below, we provide information on how we will assess the submission clustered around several aspects. The groups are expected to be of size 4, and you're expected to use pull requests and tests.
+| File | Purpose |
+| --- | --- |
+| `artifacts/vial_cnn_model.pth` | Trained PyTorch model checkpoint |
+| `artifacts/model.pkl` | Model used by the GitHub model-validator action |
+| `artifacts/version.json` | Model version and when it was trained |
+| `artifacts/drift_baseline_stats.json` | Baseline used to check for drift |
+| `models/model/` | MLflow model used for serving |
 
-### Versioning
+Training also creates `artifacts/model_results.json` with the evaluation results and `mlflow-state/` with the MLflow logs. These are available when running the Python training script directly, but are not exported by the Dagger pipeline at the moment.
 
-- Use of Git (semantic commit messages, branches, branch longevity, commit frequency/size)
-- Management of data and artifacts
-- Use of pull requests
+Generated models, artifacts and MLflow logs are kept out of Git. The `model.pkl` file is uploaded to GitHub Actions as an artifact named `model`.
 
-### Programming
+## Testing
 
-- Decomposition of Python notebook
-- Adherance to standard data science MLOps project structure
-- Presence of tests
+We have tests for the dataset, model, drift detection and serving code.
 
-### Workflow automation
+To run the tests locally, install the Python dependencies as shown above, then run:
 
-- Presence of a workflow that trains the model
-- Presence of a workflow that tests the model
-- Structure of Dagger workflow
-- Orchestration of Dagger workflow through GitHub workflow
+```bash
+python -m pip install pytest
+PYTHONPATH=src python -m pytest -v
+```
 
-### Documentation (README.md)
+The tests also run through GitHub Actions. We use the provided model-validator action to check whether the trained model makes the correct predictions on known test images.
 
-- Description of project structure
-- How to run the code and generate the model artifact
+## Model serving
 
-## Questions
+We use MLflow to serve the trained model and FastAPI to provide the API endpoints. Docker packages the model, code and dependencies together so the model can run locally and in Azure.
 
-If you have any questions about the information shared here, please feel free to post them on Learnit. Answers to private emails on this topic will also be shared on Learnit, along with the original email content, so that everyone has access to the same information.
+### Run the model locally
+
+After generating the model artifacts, build and run the Docker image from the repository root:
+
+```bash
+docker build -t model-serve:local -f docker/Dockerfile.model-serve .
+docker run --rm --name model-serve -p 5001:5001 model-serve:local
+```
+
+You can also run the API without Docker after installing the dependencies and generating the artifacts:
+
+```bash
+PYTHONPATH=src python -m uvicorn ccds.serving.app:app --port 5001
+```
+
+### API endpoints
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/health` | GET | Checks if the model is ready |
+| `/invocations` | POST | Sends images to the model and returns predictions |
+| `/infer` | POST | Another endpoint for sending images to the model |
+| `/version` | GET | Shows the model version and training time |
+| `/drift` | GET | Shows whether drift has been detected |
+
+For example, check the local model in a second terminal:
+
+```bash
+curl http://localhost:5001/health
+```
+
+When the model is ready, it returns `{"status": "ok"}`.
+
+To send a test image to the running model, run this Python example from the repository root:
+
+```python
+import base64
+from pathlib import Path
+import pandas as pd
+import requests
+
+metadata = pd.read_csv("data/test/metadata.csv")
+image_path = Path("data/test") / metadata.iloc[0]["filename"]
+image = base64.b64encode(image_path.read_bytes()).decode()
+
+response = requests.post(
+    "http://localhost:5001/invocations",
+    json={"instances": [image]},
+    timeout=60,
+)
+response.raise_for_status()
+print(response.json())
+```
+
+The model accepts images encoded as base64 strings in the `instances` list. It returns predictions, confidence scores and raw outputs.
+
+### Deployed model
+
+We use Azure Container Apps instead of DigitalOcean to host the model. The Azure configuration is in `infra/azure/app.yaml`.
+
+The deployed model is available at:
+
+https://mlops-itu-jtk.victoriousmushroom-818dcf2d.norwayeast.azurecontainerapps.io
+
+The same endpoints work with this URL instead of `http://localhost:5001`.
+
+## GitHub Actions and automation
+
+We use three workflows:
+
+- **Tests (`tests.yml`):** runs the Python tests to check the code.
+- **Train and Validate Model (`train.yml`):** runs Dagger, uploads the model artifact, runs the model-validator action, and builds and tests the Docker image. On successful runs on `main`, the image is pushed to GitHub Container Registry (GHCR) and deployed to Azure. Pull request runs do not publish or deploy the image.
+- **Check Model Drift (`drift.yml`):** checks the deployed model for drift every day at 06:30 UTC. If drift is detected, it starts the training workflow automatically.
+
+## Monitoring and retraining
+
+The model wrapper logs predictions and confidence scores when it receives images. The drift detection code compares these with the baseline from training to check if the confidence scores or class distribution have changed.
+
+If drift is detected, GitHub Actions starts a new training run. The new model is validated before it can be deployed to Azure. If validation fails, the deployed model is not replaced.
+
+The pipeline currently retrains using the existing dataset, not new labelled images from production. The inference logs are stored in the container and reset when a new model is deployed. We use the model-validator action to decide if a model passes validation, rather than comparing its F1-score with the deployed model.
+
+The deployed model is also monitored through the course's event engine.
