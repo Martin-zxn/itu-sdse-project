@@ -12,7 +12,15 @@ import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
-from sklearn.metrics import f1_score
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 from torch.utils.data import DataLoader, Dataset
 
 from ccds.modeling.model import SimpleCNN
@@ -42,6 +50,7 @@ METADATA_PATH = Path("data/images/metadata.csv")
 IMAGE_DIR = Path("data/images/raw")
 CHECKPOINT_PATH = Path("artifacts/vial_cnn_model.pth")
 DRIFT_BASELINE_PATH = Path("artifacts/drift_baseline_stats.json")
+MODEL_RESULTS_PATH = Path("artifacts/model_results.json")
 
 ImageRecord = tuple[Path, int]
 ImageTransform = Callable[[Image.Image], torch.Tensor]
@@ -350,6 +359,72 @@ def tune_threshold(
     return best_threshold
 
 
+# copied from the notebook, was missing so the test set never got used
+def evaluate_cnn_model(model, test_loader, device="cpu", threshold=DEFAULT_THRESHOLD):
+    """Evaluate the model on the test set: accuracy, F1, precision, recall, ROC-AUC."""
+    print(f"\n{'='*60}")
+    print("EVALUATING CNN MODEL")
+    print(f"{'='*60}")
+    print(f"Test batches: {len(test_loader)}")
+    print(f"Threshold: {threshold}")
+
+    model.eval()
+
+    all_preds = []
+    all_labels = []
+    all_probs = []
+
+    with torch.no_grad():
+        for images, labels in test_loader:
+            images = images.to(device)
+            labels = labels.float().to(device).view(-1, 1)
+
+            logits = model(images)
+            probs = torch.sigmoid(logits)
+
+            probs = probs.cpu().numpy()
+            preds = (probs >= threshold).astype(float).reshape(-1)
+
+            all_probs.extend(probs)
+            all_preds.extend(preds)
+            all_labels.extend(labels.cpu().numpy())
+
+    all_preds = np.array(all_preds)
+    all_labels = np.array(all_labels)
+    all_probs = np.array(all_probs)
+
+    accuracy = accuracy_score(all_labels, all_preds)
+    f1 = f1_score(all_labels, all_preds, average='binary')
+    precision = precision_score(all_labels, all_preds, average='binary')
+    recall = recall_score(all_labels, all_preds, average='binary')
+    roc_auc = roc_auc_score(all_labels, all_probs)
+
+    conf_matrix = confusion_matrix(all_labels, all_preds)
+    class_report = classification_report(all_labels, all_preds, output_dict=True)
+
+    print(f"\nTest Set Evaluation:")
+    print(f"  Accuracy: {accuracy:.4f}")
+    print(f"  F1-Score: {f1:.4f}")
+    print(f"  Precision: {precision:.4f}")
+    print(f"  Recall: {recall:.4f}")
+    print(f"  ROC-AUC: {roc_auc:.4f}")
+    print(f"\nConfusion Matrix:")
+    print(f"  [[TN, FP],")
+    print(f"   [FN, TP]] = {conf_matrix.tolist()}")
+    print(f"\nClassification Report:")
+    print(classification_report(all_labels, all_preds))
+
+    return {
+        'accuracy': accuracy,
+        'f1_score': f1,
+        'precision': precision,
+        'recall': recall,
+        'roc_auc': roc_auc,
+        'confusion_matrix': conf_matrix.tolist(),
+        'classification_report': class_report,
+    }
+
+
 def compute_drift_baseline(
     model: SimpleCNN,
     data_loader: DataLoader,
@@ -500,7 +575,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     seed_everything(args.seed)
     records = load_image_records(args.metadata, args.images)
-    train_records, validation_records, _test_records = split_records(
+    train_records, validation_records, test_records = split_records(
         records, seed=args.seed
     )
     train_transform, validation_transform = create_transforms()
@@ -516,6 +591,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         shuffle=False,
         num_workers=2,
     )
+    # test loader uses the same transform as validation (no augmentation)
+    test_loader = DataLoader(
+        VialImageDataset(test_records, validation_transform),
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=2,
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, _history = train_cnn_model(
@@ -527,6 +609,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         random_seed=args.seed,
     )
     threshold = tune_threshold(model, validation_loader, device)
+
+    # Evaluate on test set with optimal threshold
+    test_results = evaluate_cnn_model(model, test_loader, device=device, threshold=threshold)
+
     baseline_stats = compute_drift_baseline(
         model,
         validation_loader,
@@ -539,6 +625,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     print(
         f"Saved drift baseline statistics to {args.drift_baseline_output}"
     )
+
+    # Save model results
+    with open(MODEL_RESULTS_PATH, "w") as results_file:
+        json.dump(test_results, results_file, indent=2)
+    print(f"Model results saved to {MODEL_RESULTS_PATH}")
 
 
 if __name__ == "__main__":
