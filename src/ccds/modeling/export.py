@@ -39,14 +39,22 @@ def export_model():
     with open(output_path, "wb") as f:
         cloudpickle.dump(wrapper, f)
 
- # Save version information for the /version endpoint.
+     # Read the F1-score from the training results.
+    with open(output_path.parent / "model_results.json") as f:
+        test_f1_score = float(json.load(f)["f1_score"])
+
+    # Save version information for the /version endpoint.
     version_info = {
+        "test_f1_score": test_f1_score,
         "model_version": hashlib.sha256(output_path.read_bytes()).hexdigest(),
         "trained_at": datetime.fromtimestamp(
             checkpoint_path.stat().st_mtime,
             tz=timezone.utc,
         ).isoformat(),
     }
+
+    with open(output_path.parent / "version.json", "w") as f:
+        json.dump(version_info, f, indent=2)
 
     with open(output_path.parent / "version.json", "w") as f:
         json.dump(version_info, f, indent=2)

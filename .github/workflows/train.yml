@@ -16,6 +16,9 @@ jobs:
   train:
     runs-on: ubuntu-latest
 
+    outputs:
+      test_f1_score: ${{ steps.metrics.outputs.test_f1_score }}
+
     steps:
       - name: Get the code
         uses: actions/checkout@v4
@@ -29,6 +32,14 @@ jobs:
       - name: Run Dagger pipeline
         working-directory: dagger
         run: go run .
+
+
+      - name: Read model F1-score
+        id: metrics
+        run: |
+          F1=$(jq -e '.test_f1_score | numbers | select(. >= 0 and . <= 1)' artifacts/version.json)
+          echo "test_f1_score=$F1" >> "$GITHUB_OUTPUT"
+
 
       - name: Upload Model Artifact
         uses: actions/upload-artifact@v7.0.2
@@ -80,12 +91,27 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
+    concurrency:
+      group: azure-model-deployment
+      cancel-in-progress: false
+
     permissions:
       id-token: write
       contents: read
 
     steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Compare model performance
+        id: comparison
+        env:
+          TRAIN_MODEL_SCORE: ${{ needs.train.outputs.test_f1_score }}
+          PROD_ENDPOINT: https://mlops-itu-jtk.victoriousmushroom-818dcf2d.norwayeast.azurecontainerapps.io
+        run: PYTHONPATH=src python3 -m ccds.modeling.promotion
+
       - name: Log in to Azure
+        if: steps.comparison.outputs.promote == 'true'
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -93,6 +119,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Deploy to Azure
+        if: steps.comparison.outputs.promote == 'true'
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/model-serve:${GITHUB_SHA}-${GITHUB_RUN_ID}"
           az containerapp update \

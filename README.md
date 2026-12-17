@@ -37,6 +37,7 @@ itu-sdse-project/
 │   │   ├── model.py          # CNN model
 │   │   ├── train.py          # Trains and evaluates the model
 │   │   └── export.py         # Saves the model for validation and serving
+│   │   └── promotion.py      # Compares models before deployment
 │   ├── monitoring/
 │   │   └── drift.py          # Detects drift
 │   └── serving/
@@ -224,6 +225,6 @@ The model wrapper logs predictions and confidence scores when it receives images
 
 If drift is detected, GitHub Actions starts a new training run. The new model is validated before it can be deployed to Azure. If validation fails, the deployed model is not replaced.
 
-The pipeline currently retrains using the existing dataset, not new labelled images from production. The inference logs are stored in the container and reset when a new model is deployed. We use the model-validator action to decide if a model passes validation, rather than comparing its F1-score with the deployed model.
+The pipeline currently retrains using the existing dataset, not new labelled images from production. The inference logs are stored in the container and reset when a new model is deployed. After the model passes validation, we compare its F1-score with the currently deployed model's F1-score. The new model is only deployed if its score is higher. If the deployed model does not have a recorded F1-score yet, the validated model is allowed to be deployed.
 
 The deployed model is also monitored through the course's event engine.
