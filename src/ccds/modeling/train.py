@@ -8,11 +8,20 @@ import warnings
 from pathlib import Path
 from typing import Callable, Sequence, TypedDict
 
+import mlflow
 import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
-from sklearn.metrics import f1_score
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 from torch.utils.data import DataLoader, Dataset
 
 from ccds.modeling.model import SimpleCNN
@@ -42,6 +51,13 @@ METADATA_PATH = Path("data/images/metadata.csv")
 IMAGE_DIR = Path("data/images/raw")
 CHECKPOINT_PATH = Path("artifacts/vial_cnn_model.pth")
 DRIFT_BASELINE_PATH = Path("artifacts/drift_baseline_stats.json")
+MODEL_RESULTS_PATH = Path("artifacts/model_results.json")
+
+# MLflow - we log to a local sqlite db so no tracking server has to be running
+EXPERIMENT_NAME = "vial_image_classification"
+MLFLOW_STATE_DIR = "mlflow-state"
+MLFLOW_TRACKING_URI = f"sqlite:///{MLFLOW_STATE_DIR}/mlflow.db"
+MLFLOW_ARTIFACT_LOCATION = "./mlflow-state/artifacts"
 
 ImageRecord = tuple[Path, int]
 ImageTransform = Callable[[Image.Image], torch.Tensor]
@@ -65,6 +81,20 @@ class VialImageDataset(Dataset[tuple[torch.Tensor, int]]):
         if self.transform is not None:
             image = self.transform(image)
         return image, label
+
+
+def setup_mlflow_tracking(experiment_name=None):
+    """Point MLflow at the local state dir and create the experiment if needed."""
+    os.makedirs(MLFLOW_STATE_DIR, exist_ok=True)
+    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+
+    if experiment_name is None:
+        return
+
+    experiment = mlflow.get_experiment_by_name(experiment_name)
+    if experiment is None:
+        mlflow.create_experiment(experiment_name, artifact_location=MLFLOW_ARTIFACT_LOCATION)
+    mlflow.set_experiment(experiment_name)
 
 
 def seed_everything(seed: int = DEFAULT_SEED) -> None:
@@ -232,7 +262,7 @@ def train_cnn_model(
     }
     epochs_without_improvement = 0
 
-    for _epoch in range(num_epochs):
+    for epoch in range(num_epochs):
         model.train()
         train_losses: list[float] = []
         train_predictions: list[float] = []
@@ -300,6 +330,17 @@ def train_cnn_model(
         history["val_f1"].append(float(validation_f1))
         history["val_f1_macro"].append(float(validation_f1_macro))
 
+        # Log to MLflow (only if run is active)
+        # values come from history since we dont have the epoch_ variables like the notebook
+        if mlflow.active_run():
+            mlflow.log_metric("train_loss", history["train_loss"][-1], step=epoch)
+            mlflow.log_metric("val_loss", history["val_loss"][-1], step=epoch)
+            mlflow.log_metric("train_accuracy", history["train_accuracy"][-1], step=epoch)
+            mlflow.log_metric("val_accuracy", history["val_accuracy"][-1], step=epoch)
+            mlflow.log_metric("train_f1_score", history["train_f1"][-1], step=epoch)
+            mlflow.log_metric("val_f1_score", history["val_f1"][-1], step=epoch)
+            mlflow.log_metric("val_f1_macro", history["val_f1_macro"][-1], step=epoch)
+
         scheduler.step(validation_f1_macro)
         if validation_f1_macro > history["best_val_f1_macro"]:
             history["best_val_f1_macro"] = validation_f1_macro
@@ -347,7 +388,88 @@ def tune_threshold(
         if macro_f1 > best_f1:
             best_f1 = macro_f1
             best_threshold = round(float(candidate), 3)
+
+    # Log to MLflow
+    if mlflow.active_run():
+        mlflow.log_param("optimal_threshold", best_threshold)
+        mlflow.log_metric("optimal_threshold_macro_f1", best_f1)
+
     return best_threshold
+
+
+# copied from the notebook, was missing so the test set never got used
+def evaluate_cnn_model(model, test_loader, device="cpu", threshold=DEFAULT_THRESHOLD):
+    """Evaluate the model on the test set: accuracy, F1, precision, recall, ROC-AUC."""
+    print(f"\n{'='*60}")
+    print("EVALUATING CNN MODEL")
+    print(f"{'='*60}")
+    print(f"Test batches: {len(test_loader)}")
+    print(f"Threshold: {threshold}")
+
+    model.eval()
+
+    all_preds = []
+    all_labels = []
+    all_probs = []
+
+    with torch.no_grad():
+        for images, labels in test_loader:
+            images = images.to(device)
+            labels = labels.float().to(device).view(-1, 1)
+
+            logits = model(images)
+            probs = torch.sigmoid(logits)
+
+            probs = probs.cpu().numpy()
+            preds = (probs >= threshold).astype(float).reshape(-1)
+
+            all_probs.extend(probs)
+            all_preds.extend(preds)
+            all_labels.extend(labels.cpu().numpy())
+
+    all_preds = np.array(all_preds)
+    all_labels = np.array(all_labels)
+    all_probs = np.array(all_probs)
+
+    accuracy = accuracy_score(all_labels, all_preds)
+    f1 = f1_score(all_labels, all_preds, average='binary')
+    precision = precision_score(all_labels, all_preds, average='binary')
+    recall = recall_score(all_labels, all_preds, average='binary')
+    roc_auc = roc_auc_score(all_labels, all_probs)
+
+    conf_matrix = confusion_matrix(all_labels, all_preds)
+    class_report = classification_report(all_labels, all_preds, output_dict=True)
+
+    print(f"\nTest Set Evaluation:")
+    print(f"  Accuracy: {accuracy:.4f}")
+    print(f"  F1-Score: {f1:.4f}")
+    print(f"  Precision: {precision:.4f}")
+    print(f"  Recall: {recall:.4f}")
+    print(f"  ROC-AUC: {roc_auc:.4f}")
+    print(f"\nConfusion Matrix:")
+    print(f"  [[TN, FP],")
+    print(f"   [FN, TP]] = {conf_matrix.tolist()}")
+    print(f"\nClassification Report:")
+    print(classification_report(all_labels, all_preds))
+
+    # Log metrics to MLflow
+    # only log when theres a run so tests dont create random mlflow runs
+    if mlflow.active_run():
+        mlflow.log_metric("test_accuracy", accuracy)
+        mlflow.log_metric("test_f1_score", f1)
+        mlflow.log_metric("test_precision", precision)
+        mlflow.log_metric("test_recall", recall)
+        mlflow.log_metric("test_roc_auc", roc_auc)
+
+    return {
+        'accuracy': accuracy,
+        'f1_score': f1,
+        'precision': precision,
+        'recall': recall,
+        'roc_auc': roc_auc,
+        'confusion_matrix': conf_matrix.tolist(),
+        'classification_report': class_report,
+    }
 
 
 def compute_drift_baseline(
@@ -499,8 +621,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     seed_everything(args.seed)
+    setup_mlflow_tracking(EXPERIMENT_NAME)
     records = load_image_records(args.metadata, args.images)
-    train_records, validation_records, _test_records = split_records(
+    train_records, validation_records, test_records = split_records(
         records, seed=args.seed
     )
     train_transform, validation_transform = create_transforms()
@@ -516,8 +639,38 @@ def main(argv: Sequence[str] | None = None) -> None:
         shuffle=False,
         num_workers=2,
     )
+    # test loader uses the same transform as validation (no augmentation)
+    test_loader = DataLoader(
+        VialImageDataset(test_records, validation_transform),
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=2,
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if mlflow.active_run():
+        mlflow.end_run()
+        print("Ended previous active MLflow run")
+
+    mlflow.start_run(run_name="training_script")
+
+    # Log parameters to MLflow
+    mlflow.log_param("model_architecture", "SimpleCNN")
+    mlflow.log_param("batch_size", args.batch_size)
+    mlflow.log_param("num_epochs", args.epochs)
+    mlflow.log_param("learning_rate", args.learning_rate)
+    mlflow.log_param("initial_threshold", DEFAULT_THRESHOLD)
+    mlflow.log_param("num_classes", 2)
+    mlflow.log_param("image_size", "64x64")
+    mlflow.log_param("random_seed", args.seed)
+
+    # Log model architecture details
+    model_params = sum(p.numel() for p in SimpleCNN().parameters())
+    trainable_params = sum(p.numel() for p in SimpleCNN().parameters() if p.requires_grad)
+    mlflow.log_param("total_parameters", model_params)
+    mlflow.log_param("trainable_parameters", trainable_params)
+
     model, _history = train_cnn_model(
         train_loader,
         validation_loader,
@@ -527,6 +680,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         random_seed=args.seed,
     )
     threshold = tune_threshold(model, validation_loader, device)
+
+    # Evaluate on test set with optimal threshold
+    test_results = evaluate_cnn_model(model, test_loader, device=device, threshold=threshold)
+
     baseline_stats = compute_drift_baseline(
         model,
         validation_loader,
@@ -534,11 +691,45 @@ def main(argv: Sequence[str] | None = None) -> None:
         threshold=threshold,
     )
     save_drift_baseline(baseline_stats, args.drift_baseline_output)
+
+    # Log baseline statistics to MLflow
+    mlflow.log_metric("baseline_image_mean_r", baseline_stats['image_statistics']['mean_r'])
+    mlflow.log_metric("baseline_image_mean_g", baseline_stats['image_statistics']['mean_g'])
+    mlflow.log_metric("baseline_image_mean_b", baseline_stats['image_statistics']['mean_b'])
+    mlflow.log_metric("baseline_image_std_r", baseline_stats['image_statistics']['std_r'])
+    mlflow.log_metric("baseline_image_std_g", baseline_stats['image_statistics']['std_g'])
+    mlflow.log_metric("baseline_image_std_b", baseline_stats['image_statistics']['std_b'])
+    mlflow.log_metric("baseline_class_0_count", baseline_stats['class_distribution']['class_0_count'])
+    mlflow.log_metric("baseline_class_1_count", baseline_stats['class_distribution']['class_1_count'])
+    mlflow.log_metric("baseline_confidence_mean", baseline_stats['confidence_statistics']['mean'])
+    mlflow.log_metric("baseline_confidence_std", baseline_stats['confidence_statistics']['std'])
+    mlflow.log_artifact(str(args.drift_baseline_output), "drift_detection")
+
     save_checkpoint(model, args.output, threshold)
     print(f"Saved SimpleCNN checkpoint to {args.output}")
     print(
         f"Saved drift baseline statistics to {args.drift_baseline_output}"
     )
+
+    # Save model results
+    with open(MODEL_RESULTS_PATH, "w") as results_file:
+        json.dump(test_results, results_file, indent=2)
+    print(f"Model results saved to {MODEL_RESULTS_PATH}")
+
+    mlflow.log_param("classification_threshold", threshold)
+
+    # model registry + staging from the notebook is skipped, we deploy with export.py + docker instead
+    mlflow.end_run()
+
+    print("\n" + "=" * 50)
+    print("TRAINING JOB COMPLETE")
+    print("=" * 50)
+    print("\nSummary:")
+    print(f"  Training samples: {len(train_loader.dataset)}")
+    print(f"  Validation samples: {len(validation_loader.dataset)}")
+    print(f"  Test samples: {len(test_loader.dataset)}")
+    print(f"  Optimal threshold: {threshold:.4f}")
+    print(f"  Test F1-score: {test_results['f1_score']:.4f}")
 
 
 if __name__ == "__main__":
